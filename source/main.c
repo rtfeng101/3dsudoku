@@ -3,9 +3,13 @@
 #include <3ds.h>
 #include <citro2d.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include <stdbool.h>
 #include <string.h>
+#include <time.h>
+#include <sys/stat.h>	// mkdir
+#include "generator.h"
 
 // Screen sizes in pixels. (0, 0) is the top-left corner of each screen.
 #define TOP_WIDTH     400
@@ -30,10 +34,26 @@
 #define SWITCH_X  (BOX_X - 2)	// 8, lines up with the box's outer border
 #define SWITCH_W  (BOX_SIZE + 4)	// 148, the box plus its border
 #define HALF_W    (SWITCH_W / 2)	// 74, Pen | Pencil
-// settings button
+// ☰ button, back to the home screen (in the game and in History)
 #define SET_X     8
 #define SET_Y     8
 #define SET_SIZE  24	// ends at y=31, 8px above the box border
+
+// Home screen layout, shared by draw_home and handle_home: a column of 5 buttons,
+// Continue, Easy, Medium, Hard, History
+#define MENU_X    32
+#define MENU_Y    14	// (240 - 5 * MENU_H - 4 * MENU_GAP) / 2, centers the column
+#define MENU_W    256
+#define MENU_H    36
+#define MENU_GAP  8
+
+// History screen layout, shared by draw_history and handle_history: a page of rows under the ☰ button
+#define ROW_X     8
+#define ROW_Y     40	// lines up with the box border in the game
+#define ROW_W     304	// 8px margins
+#define ROW_H     22
+#define ROW_GAP   2
+#define ROWS      8	// rows per page, the last ends at y=230
 
 // Colors, shared by both screens. #define because C2D_Color32 isn't a compile-time constant in C.
 #define WHITE               C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF)	// screen background
@@ -46,6 +66,10 @@
 #define CONFLICT_COLOR      C2D_Color32(0xC8, 0x30, 0x30, 0xFF)	// red, penned numbers that repeat in their row, column or box
 #define CONFLICT_BG_COLOR   C2D_Color32(0xF6, 0xD3, 0xD3, 0xFF)	// light red, background of a conflicting cell
 
+// Files on the SD card. Changing what one holds? Rename it too, or old files get misread.
+#define SAVE_PATH    "sdmc:/3ds/sudoku/game.bin"	// the unfinished game, for Continue
+#define HISTORY_PATH "sdmc:/3ds/sudoku/history.bin"	// one Record per solve, oldest first
+
 // 0 means an empty cell.
 int board[9][9];
 // true for cells that came with the puzzle or got locked in (the player can't change them).
@@ -56,39 +80,41 @@ u16 notes[9][9];
 int cursorRow = 0, cursorCol = 0;
 bool pencil = false;
 
-// The answer to the puzzle in load_puzzle, used to lock in correct rows, columns and boxes.
-// shortcut: hardcoded alongside the puzzle, replace with a solver when you add more puzzles
-static const int solution[9][9] = {
-	{5, 3, 4,  6, 7, 8,  9, 1, 2},
-	{6, 7, 2,  1, 9, 5,  3, 4, 8},
-	{1, 9, 8,  3, 4, 2,  5, 6, 7},
+// The numbers the current puzzle started with, kept for its history record.
+int givens[9][9];
+// The answer to the current puzzle, from solve(). Used to lock in correct rows, columns and boxes.
+int solution[9][9];
+int difficulty;	// 0 Easy, 1 Medium, 2 Hard: an index into DIFFICULTY_NAMES
+u32 frames;	// frames played in the current game, 60 a second
+bool canContinue;	// true while there's an unsolved game for the home screen's Continue button
 
-	{8, 5, 9,  7, 6, 1,  4, 2, 3},
-	{4, 2, 6,  8, 5, 3,  7, 9, 1},
-	{7, 1, 3,  9, 2, 4,  8, 5, 6},
+static const char* const DIFFICULTY_NAMES[] = {"Easy", "Medium", "Hard"};
 
-	{9, 6, 1,  5, 3, 7,  2, 8, 4},
-	{2, 8, 7,  4, 1, 9,  6, 3, 5},
-	{3, 4, 5,  2, 8, 6,  1, 7, 9},
-};
+// Which screen is up. main() picks the input and draw functions by it.
+enum { SCREEN_HOME, SCREEN_GAME, SCREEN_HISTORY } screen = SCREEN_HOME;
+int homeChoice;	// selected home button: 0 Continue, 1-3 a difficulty, 4 History
+int generating = -1;	// difficulty being made. Set on the frame its button is picked, so "Making a puzzle..." shows during the wait
 
-// Puts a starting puzzle into board[][] and marks its cells in fixed[][].
-void load_puzzle(void)
+// One solved puzzle in the history file.
+typedef struct {
+	u8 difficulty;
+	int givens[9][9];
+	u32 seconds;	// solve time
+	time_t date;	// when it was solved
+} Record;
+
+// shortcut: History shows only the newest 100 solves, read the file a page at a time if players want them all
+#define MAX_HISTORY 100
+Record history[MAX_HISTORY];	// newest first, filled by load_history
+int historyCount;
+int historyChoice;	// selected row, an index into history[]
+
+// Starts a game from a puzzle's given numbers: resets the board, notes, cursor and timer, and solves for solution[][].
+void start_game(int puzzle[9][9], int diff)
 {
-	// shortcut: one hardcoded puzzle, swap for a list or generator when you want variety
-	static const int puzzle[9][9] = {
-		{5, 3, 0,  0, 7, 0,  0, 0, 0},
-		{6, 0, 0,  1, 9, 5,  0, 0, 0},
-		{0, 9, 8,  0, 0, 0,  0, 6, 0},
-
-		{8, 0, 0,  0, 6, 0,  0, 0, 3},
-		{4, 0, 0,  8, 0, 3,  0, 0, 1},
-		{7, 0, 0,  0, 2, 0,  0, 0, 6},
-
-		{0, 6, 0,  0, 0, 0,  2, 8, 0},
-		{0, 0, 0,  4, 1, 9,  0, 0, 5},
-		{0, 0, 0,  0, 8, 0,  0, 7, 9},
-	};
+	memcpy(givens, puzzle, sizeof givens);
+	memcpy(solution, puzzle, sizeof solution);
+	solve(solution, 1);
 
 	for (int row = 0; row < 9; row++) {
 		for (int col = 0; col < 9; col++) {
@@ -96,6 +122,13 @@ void load_puzzle(void)
 			fixed[row][col] = puzzle[row][col] != 0;	// given numbers can't be changed
 		}
 	}
+	memset(notes, 0, sizeof notes);
+	cursorRow = cursorCol = 0;
+	pencil = false;
+	difficulty = diff;
+	frames = 0;
+	canContinue = true;
+	screen = SCREEN_GAME;
 }
 
 // can `num` go at (row, col)? false if it repeats in the row, the column or the 3x3 box (the cell itself doesn't count)
@@ -160,8 +193,87 @@ void lock_groups(int row, int col)
 	}
 }
 
-// D-pad moves the cursor, the circle pad jumps a box, the touch screen picks numbers and tools,
-// B erases, L/R flip Pen | Pencil. kDown = buttons pressed this frame (from hidKeysDown()).
+// Writes the unfinished game to the SD card, so Continue works after the app closes.
+void save_game(void)
+{
+	FILE* f = fopen(SAVE_PATH, "wb");
+	if (!f) return;
+	fwrite(givens, sizeof givens, 1, f);
+	fwrite(board, sizeof board, 1, f);
+	fwrite(fixed, sizeof fixed, 1, f);
+	fwrite(notes, sizeof notes, 1, f);
+	fwrite(&difficulty, sizeof difficulty, 1, f);
+	fwrite(&frames, sizeof frames, 1, f);
+	fclose(f);
+}
+
+// Reads back what save_game wrote. false if there's no save, or it's cut short or corrupt.
+bool load_game(void)
+{
+	FILE* f = fopen(SAVE_PATH, "rb");
+	if (!f) return false;
+	bool ok = fread(givens, sizeof givens, 1, f) == 1
+		&& fread(board, sizeof board, 1, f) == 1
+		&& fread(fixed, sizeof fixed, 1, f) == 1
+		&& fread(notes, sizeof notes, 1, f) == 1
+		&& fread(&difficulty, sizeof difficulty, 1, f) == 1
+		&& fread(&frames, sizeof frames, 1, f) == 1;
+	fclose(f);
+
+	memcpy(solution, givens, sizeof solution);
+	return ok && difficulty >= 0 && difficulty < 3 && solve(solution, 1) == 1;
+}
+
+// Adds the game just solved to the history file, and deletes its save: there's nothing left to continue.
+void record_solve(void)
+{
+	Record r = { .difficulty = difficulty, .seconds = frames / 60, .date = time(NULL) };
+	memcpy(r.givens, givens, sizeof r.givens);
+
+	// "r+b" and a seek instead of "ab": a record cut short by a power cut gets written over, not left to shift every later one
+	FILE* f = fopen(HISTORY_PATH, "r+b");
+	if (!f) f = fopen(HISTORY_PATH, "ab");	// no file yet. Not "wb": that would wipe the history if "r+b" failed some other way
+	if (f) {
+		fseek(f, 0, SEEK_END);
+		fseek(f, ftell(f) / (long)sizeof r * (long)sizeof r, SEEK_SET);
+		fwrite(&r, sizeof r, 1, f);
+		fclose(f);
+	}
+
+	remove(SAVE_PATH);
+	canContinue = false;
+}
+
+// Reads the newest solves (up to MAX_HISTORY) from the history file into history[], newest first.
+void load_history(void)
+{
+	historyCount = 0;
+	FILE* f = fopen(HISTORY_PATH, "rb");
+	if (!f) return;	// nothing solved yet
+
+	fseek(f, 0, SEEK_END);
+	long total = ftell(f) / (long)sizeof(Record);	// a half-written record at the end doesn't count
+	for (long i = total - 1; i >= 0 && historyCount < MAX_HISTORY; i--) {
+		Record* r = &history[historyCount];
+		fseek(f, i * (long)sizeof(Record), SEEK_SET);
+		if (fread(r, sizeof *r, 1, f) == 1 && r->difficulty < 3) {	// a corrupt record would read past DIFFICULTY_NAMES
+			historyCount++;
+		}
+	}
+	fclose(f);
+}
+
+// Shows the home screen, with Continue picked if there's a game to go back to. Leaving a game saves it,
+// so Continue survives a crash too.
+void go_home(void)
+{
+	if (screen == SCREEN_GAME && canContinue) save_game();
+	homeChoice = canContinue ? 0 : 1;
+	screen = SCREEN_HOME;
+}
+
+// Game screen: D-pad moves the cursor, the circle pad jumps a box, the touch screen picks numbers and tools,
+// B erases, L/R flip Pen | Pencil, ☰ goes home. kDown = buttons pressed this frame (from hidKeysDown()).
 void handle_input(u32 kDown)
 {
 	// set by steps 2-3: 1-9 from the pad, -1 for erase, 0 if nothing was pressed
@@ -245,9 +357,9 @@ void handle_input(u32 kDown)
 			num = -1;
 		}
 
-		// settings button (nothing to open yet)
+		// ☰ button: back to the home screen
 		if (inside(px, py, SET_X, SET_Y, SET_SIZE, SET_SIZE)) {
-			// TODO: open settings
+			go_home();
 		}
 	}
 
@@ -267,8 +379,94 @@ void handle_input(u32 kDown)
 	if (!pencil) {
 		board[cursorRow][cursorCol] = num;
 		lock_groups(cursorRow, cursorCol);
+		if (is_solved()) record_solve();	// runs once: solving locks every cell, so no entry can come after
 	} else if (board[cursorRow][cursorCol] == 0) {
 		notes[cursorRow][cursorCol] ^= 1 << num; // flips the bitmask
+	}
+}
+
+// Home screen: the D-pad and A, or a tap, pick Continue, a difficulty or History.
+void handle_home(u32 kDown)
+{
+	// the frame after a difficulty was picked: its button says "Making a puzzle..." now, so make it
+	if (generating >= 0) {
+		int puzzle[9][9];
+		generate(puzzle, generating);
+		start_game(puzzle, generating);
+		generating = -1;
+		return;
+	}
+
+	int first = canContinue ? 0 : 1;	// skip Continue when there's no game to go back to
+	int pick = -1;
+
+	if ((kDown & KEY_DUP) && homeChoice > first) {
+		homeChoice--;
+	}
+	if ((kDown & KEY_DDOWN) && homeChoice < 4) {
+		homeChoice++;
+	}
+	if (kDown & KEY_A) {
+		pick = homeChoice;
+	}
+
+	// touch: the button under the stylus, same rects as draw_home
+	if (kDown & KEY_TOUCH) {
+		touchPosition touch;
+		hidTouchRead(&touch);
+		for (int i = first; i < 5; i++) {
+			if (inside(touch.px, touch.py, MENU_X, MENU_Y + i * (MENU_H + MENU_GAP), MENU_W, MENU_H)) {
+				pick = homeChoice = i;
+			}
+		}
+	}
+
+	if (pick == 0) {
+		screen = SCREEN_GAME;	// the game never left the globals
+	} else if (pick == 4) {
+		load_history();
+		historyChoice = 0;
+		screen = SCREEN_HISTORY;
+	} else if (pick > 0) {
+		generating = pick - 1;
+	}
+}
+
+// History screen: the D-pad and A, or a tap, replay a solved puzzle. B or ☰ goes home.
+void handle_history(u32 kDown)
+{
+	int pick = -1;
+
+	if ((kDown & KEY_DUP) && historyChoice > 0) {
+		historyChoice--;
+	}
+	if ((kDown & KEY_DDOWN) && historyChoice < historyCount - 1) {
+		historyChoice++;
+	}
+	if ((kDown & KEY_A) && historyCount > 0) {
+		pick = historyChoice;
+	}
+	if (kDown & KEY_B) {
+		go_home();
+	}
+
+	// touch: a row on screen or the ☰ button, same rects as draw_history
+	if (kDown & KEY_TOUCH) {
+		touchPosition touch;
+		hidTouchRead(&touch);
+		int page = historyChoice / ROWS * ROWS;	// index of the first row on screen
+		for (int i = 0; i < ROWS && page + i < historyCount; i++) {
+			if (inside(touch.px, touch.py, ROW_X, ROW_Y + i * (ROW_H + ROW_GAP), ROW_W, ROW_H)) {
+				pick = page + i;
+			}
+		}
+		if (inside(touch.px, touch.py, SET_X, SET_Y, SET_SIZE, SET_SIZE)) {
+			go_home();
+		}
+	}
+
+	if (pick >= 0) {
+		start_game(history[pick].givens, history[pick].difficulty);
 	}
 }
 
@@ -285,7 +483,16 @@ void draw_centered(C2D_TextBuf textBuf, const char* str, float x, float y, float
 	C2D_DrawText(&text, C2D_WithColor, floorf(x + (w - textW) / 2), floorf(y + (h - textH) / 2), 0, scale, scale, color);
 }
 
-// bottom screen: a zoomed view of the cursor's 3x3 box, a number pad,
+// The ☰ button in the top left of the bottom screen, in the game and in History.
+void draw_menu_button(void)
+{
+	C2D_DrawRectSolid(SET_X, SET_Y, 0, SET_SIZE, SET_SIZE, CELL_COLOR);
+	for (int i = 0; i < 3; i++) {
+		C2D_DrawRectSolid(SET_X + 5, SET_Y + 6 + i * 5, 0, 14, 2, THICK_COLOR);	// 3 bars, 14x2, 5px apart
+	}
+}
+
+// Game, bottom screen: a zoomed view of the cursor's 3x3 box, a number pad,
 // a Pen | Pencil switch and an Erase button.
 void draw_bottom(C2D_TextBuf textBuf)
 {
@@ -331,11 +538,8 @@ void draw_bottom(C2D_TextBuf textBuf)
 	// erase button
 	C2D_DrawRectSolid(PAD_X, TOOL_Y, 0, PAD_SIZE, TOOL_H, CELL_COLOR);
 
-	// settings button in the top left, with a ☰ icon
-	C2D_DrawRectSolid(SET_X, SET_Y, 0, SET_SIZE, SET_SIZE, CELL_COLOR);
-	for (int i = 0; i < 3; i++) {
-		C2D_DrawRectSolid(SET_X + 5, SET_Y + 6 + i * 5, 0, 14, 2, THICK_COLOR);	// 3 bars, 14x2, 5px apart
-	}
+	// ☰ button in the top left
+	draw_menu_button();
 
 	// step 5: text for pad digits, button labels, "Box N" label
 	// label
@@ -390,7 +594,7 @@ void draw_bottom(C2D_TextBuf textBuf)
 	}
 }
 
-// top screen: the whole 9x9 board, the title on the left,
+// Game, top screen: the whole 9x9 board, the title, timer and difficulty on the left,
 // "Solved!" on the right.
 void draw_top(C2D_TextBuf textBuf, u32 seconds)
 {
@@ -467,15 +671,75 @@ void draw_top(C2D_TextBuf textBuf, u32 seconds)
 		}
 	}
 
-	// step 6: left panel, "Sudoku" and Pen / Pencil, centered in the space left of the board
+	// step 6: left panel, "Sudoku", the timer and the difficulty, centered in the space left of the board
 	draw_centered(textBuf, "Sudoku", 0, boardY, boardX, 24, 0.8f, THICK_COLOR);
 	char timeBuf[12];
 	snprintf(timeBuf, sizeof timeBuf, "%lu:%02lu", seconds / 60, seconds % 60);
 	draw_centered(textBuf, timeBuf, 0, boardY + 24, boardX, 24, 0.8f, THICK_COLOR);
+	draw_centered(textBuf, DIFFICULTY_NAMES[difficulty], 0, boardY + 48, boardX, 24, 0.8f, THICK_COLOR);
 
 	// step 7: right panel, "Solved!" when is_solved(), on the same line as the title
 	if (is_solved()) {
 		draw_centered(textBuf, "Solved!", boardX + boardSize, boardY, TOP_WIDTH - boardX - boardSize, 24, 0.8f, THICK_COLOR);
+	}
+}
+
+// Top screen of the home and History screens: the title, and a hint under it.
+void draw_title(C2D_TextBuf textBuf, const char* hint)
+{
+	draw_centered(textBuf, "Sudoku", 0, 70, TOP_WIDTH, 60, 1.5f, THICK_COLOR);
+	draw_centered(textBuf, hint, 0, 140, TOP_WIDTH, 30, 0.7f, THICK_COLOR);
+}
+
+// Home, bottom screen: a column of buttons. Continue shows the saved game's difficulty and time,
+// grayed out when there's no game.
+void draw_home(C2D_TextBuf textBuf)
+{
+	char cont[32] = "Continue";
+	if (canContinue) {
+		snprintf(cont, sizeof cont, "Continue  %s %lu:%02lu", DIFFICULTY_NAMES[difficulty], frames / 60 / 60, frames / 60 % 60);
+	}
+	const char* labels[5] = {cont, DIFFICULTY_NAMES[0], DIFFICULTY_NAMES[1], DIFFICULTY_NAMES[2], "History"};
+	if (generating >= 0) {
+		labels[generating + 1] = "Making a puzzle...";
+	}
+
+	for (int i = 0; i < 5; i++) {
+		int y = MENU_Y + i * (MENU_H + MENU_GAP);
+		C2D_DrawRectSolid(MENU_X, y, 0, MENU_W, MENU_H, i == homeChoice ? HIGHLIGHT_COLOR : CELL_COLOR);
+		draw_centered(textBuf, labels[i], MENU_X, y, MENU_W, MENU_H, 0.8f, i == 0 && !canContinue ? THIN_COLOR : THICK_COLOR);
+	}
+}
+
+// History, bottom screen: the ☰ button and a label, then a page of solves, newest first: difficulty, time and date.
+void draw_history(C2D_TextBuf textBuf)
+{
+	draw_menu_button();
+
+	int page = historyChoice / ROWS * ROWS;	// index of the first row on screen
+	char label[32] = "History";
+	if (historyCount > ROWS) {
+		snprintf(label, sizeof label, "History %d/%d", page / ROWS + 1, (historyCount + ROWS - 1) / ROWS);
+	}
+	draw_centered(textBuf, label, 0, SET_Y, BOTTOM_WIDTH, SET_SIZE, 1.0f, THICK_COLOR);
+
+	if (historyCount == 0) {
+		draw_centered(textBuf, "No solved puzzles yet", 0, ROW_Y, BOTTOM_WIDTH, ROWS * (ROW_H + ROW_GAP), 0.8f, THICK_COLOR);
+		return;
+	}
+
+	for (int i = 0; i < ROWS && page + i < historyCount; i++) {
+		Record* r = &history[page + i];
+		int y = ROW_Y + i * (ROW_H + ROW_GAP);
+		C2D_DrawRectSolid(ROW_X, y, 0, ROW_W, ROW_H, page + i == historyChoice ? HIGHLIGHT_COLOR : CELL_COLOR);
+
+		char timeBuf[12], dateBuf[12];
+		snprintf(timeBuf, sizeof timeBuf, "%lu:%02lu", r->seconds / 60, r->seconds % 60);
+		strftime(dateBuf, sizeof dateBuf, "%b %d", localtime(&r->date));
+		const char* columns[3] = {DIFFICULTY_NAMES[r->difficulty], timeBuf, dateBuf};
+		for (int c = 0; c < 3; c++) {
+			draw_centered(textBuf, columns[c], ROW_X + c * ROW_W / 3, y, ROW_W / 3, ROW_H, 0.7f, THICK_COLOR);
+		}
 	}
 }
 
@@ -490,34 +754,58 @@ int main(int argc, char* argv[])
 	C3D_RenderTarget* bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
 	C2D_TextBuf textBuf = C2D_TextBufNew(1024);	// room for 256 glyphs per frame
 
-	load_puzzle();
-	u32 frames = 0; //>60 per second, sync to screen refresh
+	srand(time(NULL));	// a different puzzle each launch
+	// the save and history files go in sdmc:/3ds/sudoku. mkdir fails harmlessly when a folder exists.
+	mkdir("sdmc:/3ds", 0777);
+	mkdir("sdmc:/3ds/sudoku", 0777);
+	canContinue = load_game();
+	go_home();
 
 	while (aptMainLoop())
 	{
 		hidScanInput();
 		u32 kDown = hidKeysDown();
 
-		if (kDown & KEY_START)
-			break;
+		// START quits from the home screen, and goes back to it from the others
+		if (kDown & KEY_START) {
+			if (screen == SCREEN_HOME)
+				break;
+			go_home();
+		} else if (screen == SCREEN_HOME) {
+			handle_home(kDown);
+		} else if (screen == SCREEN_GAME) {
+			handle_input(kDown);
+		} else {
+			handle_history(kDown);
+		}
 
-		handle_input(kDown);
-
-		if (!is_solved()) frames++; // timer stops on solve
+		if (screen == SCREEN_GAME && !is_solved()) frames++; // the timer runs only while an unsolved game is on screen
 
 		C2D_TextBufClear(textBuf);
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
 		C2D_TargetClear(top, WHITE);
 		C2D_SceneBegin(top);
-		draw_top(textBuf, frames / 60);
+		if (screen == SCREEN_GAME) {
+			draw_top(textBuf, frames / 60);
+		} else {
+			draw_title(textBuf, screen == SCREEN_HOME ? "START: quit" : "A: replay   B: back");
+		}
 
 		C2D_TargetClear(bottom, WHITE);
 		C2D_SceneBegin(bottom);
-		draw_bottom(textBuf);
+		if (screen == SCREEN_HOME) {
+			draw_home(textBuf);
+		} else if (screen == SCREEN_GAME) {
+			draw_bottom(textBuf);
+		} else {
+			draw_history(textBuf);
+		}
 
 		C3D_FrameEnd(0);	// also swaps buffers and waits for vblank
 	}
+
+	if (canContinue) save_game();	// closing from the HOME menu or powering off mid-game never goes through go_home
 
 	C2D_TextBufDelete(textBuf);
 	C2D_Fini();
